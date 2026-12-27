@@ -1,0 +1,63 @@
+name: Repository Keep Alive
+
+on:
+  schedule:
+    # Primary monthly run and a mid-month fallback (09:17 Singapore time).
+    - cron: '17 1 1,15 * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/keep-alive.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repository-keep-alive
+  cancel-in-progress: false
+
+jobs:
+  keep-alive:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Maintain repository activity
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Retry against the latest branch tip if another push races this run.
+          for attempt in 1 2 3; do
+            git fetch --no-tags origin "$DEFAULT_BRANCH"
+            git reset --hard FETCH_HEAD
+
+            # A scheduled run only needs a commit if activity is older than 25 days.
+            # Manual runs and workflow-file updates exercise the actual push.
+            if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+              age_seconds=$(( $(date +%s) - $(git log -1 --format=%ct) ))
+              if (( age_seconds < 25 * 86400 )); then
+                echo "Recent repository activity detected; no keep-alive commit needed."
+                exit 0
+              fi
+            fi
+
+            git commit --allow-empty -m "chore: keep repository active"
+            if git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"; then
+              exit 0
+            fi
+            sleep $(( attempt * 5 ))
+          done
+
+          echo "::error::Unable to push keep-alive commit after three attempts."
+          exit 1
